@@ -1195,7 +1195,7 @@ export const MoBookAuthPlugin = async ({ magpie, directory } = {}) => {
           }
           if (!Object.keys(rows).length) return fallback
           // 图像模型必须经 models hook 声明才能进 Images 抽屉（宿主 Drawers 读 pp.Models）。
-          // 当前宿主 pluginTalks 会同时把它留在对话列表；要「只进 Images」需宿主特例（patches/draw_mobook.go，重编译 magpie）。
+          // 当前宿主 pluginTalks 会同时把它留在对话列表；这是宿主的行为，插件侧无法只靠配置分开。
           return { ...rows, ...imageModels(), ...speechModels() }
         } catch (error) {
           if (error?.signIn === 'expired') throw error

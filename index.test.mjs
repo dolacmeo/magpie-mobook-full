@@ -257,7 +257,7 @@ test('credOf 从 device.appId 兜底解析 scope', () => {
 
 test('credOf 缺省 desktop appId 时回退到 desktop client scope', () => {
   const cred = credOf({ type: 'oauth', access: 'token', metadata: { tk: 'token', uid: '42', platform: 'desktop' } })
-  assert.equal(cred.appId, 200)
+  assert.equal(cred.appId, appIdForApi(110))
 })
 
 test('OpenCode 2.x 适配器续期过期的 1.x OAuth 凭据并保存结果', async () => {
@@ -571,9 +571,9 @@ test('手机号 + 短信验证码：authorize 先发码，callback 换登录态'
         status: 1,
       },
     },
-    '/organization/getBotListV3': (body) => body._appId === 200
+    '/organization/getBotListV3': (body) => body._appId === appIdForApi(110)
       // 桌面作用域已有「本插件为该用户生成的那台」客户端（按 uid 生成的名字），应被复用
-      ? { code: 0, success: true, data: [{ id: 88827, token: 'btk_dev', name: windowsClientName('6810'), appId: 200 }] }
+      ? { code: 0, success: true, data: [{ id: 88827, token: 'btk_dev', name: windowsClientName('6810'), appId: appIdForApi(110) }] }
       : { code: 0, success: true, data: [{ id: 12331, token: 'btk_x', name: 'bot6810_1000', appId: 40 }] },
   })
   const original = globalThis.fetch
@@ -646,9 +646,9 @@ test('手机号登录：没有客户端时才登记一台（Windows 名称 + dev
     '/user/generateCode': { code: 0, success: true, data: true },
     '/user/login': { code: 0, success: true, data: { token: 'puSMS2', userId: 6810 } },
     '/user/getUserById': { code: 0, success: true, data: { id: 6810, name: 'LGZA8759', mobile: '156****8759' } },
-    '/organization/getBotListV3': (body) => body._appId === 200
+    '/organization/getBotListV3': (body) => body._appId === appIdForApi(110)
       ? (body.deviceId
-        ? { code: 0, success: true, data: [{ id: 9001, token: 'btk_new', name: body.botName, appId: 200 }] }
+        ? { code: 0, success: true, data: [{ id: 9001, token: 'btk_new', name: body.botName, appId: appIdForApi(110) }] }
         : { code: 0, success: true, data: [] })
       : { code: 0, success: true, data: [{ id: 1, token: 'btk_web', name: 'web', appId: 40 }] },
     '/organization/getApiKeyConfigDetail': {
@@ -674,7 +674,7 @@ test('手机号登录：没有客户端时才登记一台（Windows 名称 + dev
     assert.equal(botCalls.length, 3) // web ensureBot + desktop list + desktop register
     const reg = botCalls.find((c) => c.body.deviceId)
     assert.ok(reg, '登记客户端时传 deviceId')
-    assert.equal(reg.body._appId, 200)
+    assert.equal(reg.body._appId, appIdForApi(110))
     assert.equal(reg.body.deviceId, out.metadata.device.deviceId)
     assert.equal(reg.body.botName, out.metadata.device.botName)
     const configCall = calls.find((c) => c.path === '/organization/getApiKeyConfigDetail')
@@ -870,7 +870,7 @@ test('exchangeUserToken 用 botToken 换用户令牌', async () => {
   assert.equal(got.token, 'utok')
   assert.equal(got.expiresAt, 1796776899000)
   assert.equal(calls[0].body.botToken, 'btk_x')
-  assert.equal(calls[0].body._appId, 200)
+  assert.equal(calls[0].body._appId, appIdForApi(110))
 })
 
 test('gatewayFetch 把 /images/generations 转到墨宝 v3 并改写尺寸', async () => {

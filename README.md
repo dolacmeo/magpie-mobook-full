@@ -2,15 +2,19 @@
 
 **Version: 0.9.1**
 
-> **Private full build** — not submitted to the community registry. It provides provider id `mobook`,
-> so do **not** install it together with the community package that also claims `mobook`: two plugins
-> on the same provider id would collide in Magpie. Use one of the two.
+> **Unreviewed build** — this package is not in the community `registry.json` and has not been reviewed
+> by the magpie-community maintainers; Magpie finds it through the GitHub topic `magpie-plugin` and
+> lists it as an unreviewed community plugin.
 
-MoBook / 书灵墨宝 (`mobook.me`) **subscription** provider for Magpie and OpenCode: sign in with a phone
-number and SMS code, with the whole site Cookie, or by importing the local desktop client's login state;
-chat through the account's own API key; list the models with their ink-drop multipliers; claim the daily
-check-in; drive the growth-plan task list; and use image generation, TTS and realtime ASR.
+MoBook / 书灵墨宝 (`mobook.me`) **subscription** provider for Magpie and OpenCode, and the **full variant**
+of the community package `@magpie-community/opencode-mobook-auth` (`mobook`): sign-in, chat, models, the
+usage card and the daily check-in are the same build. What it adds is **growth-plan task automation** — a
+background runner that joins and completes the growth-plan task list, and the `mobook_task_status`
+(read-only) and `mobook_tasks` (start the run) agent tools.
 
+> It claims provider id `mobook`, so do **not** install it together with the community package: two
+> plugins on the same provider id collide in Magpie. Use one of the two.
+>
 > Unofficial. Not affiliated with MoBook / 数传集团. It calls the same web APIs the site itself calls,
 > so a change on their side can break it.
 
@@ -25,12 +29,12 @@ check-in; drive the growth-plan task list; and use image generation, TTS and rea
 | Speech | `mobook-tts` (Doubao Seed-Audio 1.0) on `/v1/audio/speech`; `/v1/audio/transcriptions` through Tencent realtime ASR |
 | Usage card | ink-drop usage over non-expired batches with the nearest expiry, recharge/gift pools, recording minutes + points, activity-map streak + makeup cards |
 | Check-in | daily check-in; the activity map is checked first, so the punch-in conversation only runs when today is not active yet (can be switched off) |
-| Agent tools | `mobook_task_status` (read-only) and `mobook_tasks` (background runner, easiest-first, human-like waits, JSONL log) |
+| Agent tools **(full build only)** | `mobook_task_status` (read-only) and `mobook_tasks` (background runner, easiest-first, human-like waits, JSONL log) — the growth-plan task automation this variant adds |
 
 ## Install
 
 ```
-magpie plugin add /path/to/magpie-mobook-full
+magpie plugin add github:dolacmeo/magpie-mobook-full   # or: magpie plugin add /path/to/magpie-mobook-full
 magpie plugin on mobook
 ```
 
@@ -201,14 +205,18 @@ and from `done.json`, so a day with only them left counts as done.
 ## Tests
 
 ```
-bun test   # 118 tests (95 + 23 for the task runner)
+bun test   # 119 tests (96 + 23 for the task runner)
 ```
 
 ## 中文
 
-> 私有完整版：不提交社区插件市场；provider id 仍是 `mobook`，**不要**和社区里同样声明 `mobook` 的插件同时安装（同一个 provider id 在 magpie 里会撞车）。
+> **未审核构建**：本包不在社区 `registry.json` 里，也没有经过 magpie-community 维护者审核；magpie 靠 GitHub 主题 `magpie-plugin` 找到它，会显示为「未审核」的社区插件。
 
-书灵墨宝（MoBook，`mobook.me`）的 Magpie / OpenCode **订阅**插件，面向出版编辑场景的 AI 平台。
+书灵墨宝（MoBook，`mobook.me`）的 Magpie / OpenCode **订阅**插件，社区插件 `@magpie-community/opencode-mobook-auth`（`mobook`）的**完整版**：登录、对话、模型、用量卡、每日签到与社区版同一份实现；多出来的是**成长计划任务自动化**——后台 runner 自动领取并完成任务清单，另带 `mobook_task_status`（只读）和 `mobook_tasks`（开始执行）两个智能体工具。
+
+> provider id 仍是 `mobook`，**不要**和社区版同时安装（同一个 provider id 在 magpie 里会撞车），二选一。
+>
+> 非官方项目，与墨宝 / 数传集团无关；调用的是网站自己的接口，对方改版就可能失效。
 
 ### 功能总览
 
@@ -221,12 +229,12 @@ bun test   # 118 tests (95 + 23 for the task runner)
 | 语音 | `mobook-tts`（Doubao Seed-Audio 1.0）走 `/v1/audio/speech`；转写走腾讯实时 ASR |
 | 用量卡 | 未过期额度的墨滴用量 + 最近到期、充值/礼包合并行、录音时长与积分、活跃地图 |
 | 签到 | 每日签到；先查活跃地图，今天还没活跃才发打卡对话（可关） |
-| 智能体工具 | `mobook_task_status`（只读）、`mobook_tasks`（后台跑、从易到难、拟人等待、JSONL 日志） |
+| 智能体工具（仅完整版） | `mobook_task_status`（只读）、`mobook_tasks`（后台跑、从易到难、拟人等待、JSONL 日志）——完整版多出来的成长计划任务自动化 |
 
 ### 安装
 
 ```
-magpie plugin add /path/to/magpie-mobook-full
+magpie plugin add github:dolacmeo/magpie-mobook-full   # 或本机路径：magpie plugin add /path/to/magpie-mobook-full
 magpie plugin on mobook
 ```
 
@@ -319,7 +327,7 @@ magpie 把插件工具挂到内置 MCP 服务器 `http://127.0.0.1:3425/mcp/magp
 - 日志在 `<magpie 配置>/mobook-tasks/<uid>/latest.jsonl`（上一次留 `previous.jsonl`）；全部领完后写 `done.json`，
   当天签到就不再起任务线程。
 - 失败不吞：动作发消息失败会抛出来；登录态失效时整轮立即中止，不再拿过期凭据把每个动作都跑一遍。
-- runner 在**插件宿主内**作为普通子进程启动（`node task-runner.mjs <log> <heartbeat> --stdin`，不 detached、不写任何启动器脚本），宿主退出或被回收时它一起停——这是这个私有构建明确接受的取舍。凭据只经 **stdin 的 JSON** 交过去：没有 `.cmd`/`.vbs`/`.ps1`、没有 per-run 凭据文件、不走环境变量，也不上命令行。
+- runner 在**插件宿主内**作为普通子进程启动（`node task-runner.mjs <log> <heartbeat> --stdin`，不 detached、不写任何启动器脚本），宿主退出或被回收时它一起停——这是这个构建明确接受的取舍。凭据只经 **stdin 的 JSON** 交过去：没有 `.cmd`/`.vbs`/`.ps1`、没有 per-run 凭据文件、不走环境变量，也不上命令行。
 
 可自动化的共 13 项任务、9 种规则类型（12 / 13 / 14 / 15 / 17 / 18 / 19 / 22 / 23）。小程序端对话（16）与
 审校批注（20）是人工任务：不计入 `任务 x/y`、不写进 `done.json`，只剩它们时即视为今天完成。
@@ -364,5 +372,5 @@ magpie 把插件工具挂到内置 MCP 服务器 `http://127.0.0.1:3425/mcp/magp
 ### 测试
 
 ```
-bun test   # 118 个用例（95 + 23），约 2 秒
+bun test   # 119 个用例（96 + 23），约 2 秒
 ```

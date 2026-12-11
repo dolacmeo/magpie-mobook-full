@@ -213,6 +213,89 @@ export async function claimCheckin(cred, activityId, deps = {}) {
   return await apiCall(cred, '/activity/dailyCheckin', { userId: Number(cred.uid), activityId: Number(activityId) }, deps)
 }
 
+// ---- 协作通知心跳 ----
+
+// sendHeartbeat 上报一次在线心跳（网页端协作面板打开时立刻发一次，之后每 60 秒一次）。
+// 抓包契约里有两个坑：
+//   1) 外层 userId 与 ext 里的 _userId / userId 都必须是**字符串**——换成数字 sign 就对不上抓包；
+//   2) ext 本身是**字符串**（JSON.stringify 后再被 signOf 当普通字符串拼进签名），不是对象。
+// bot_id 是数字，bot_token 是字符串。apiCall 会自动再补 _orgId/_domainId/_appId/_userId 四个数字 meta。
+// 已知局限：apiCall 只在 code !== 0 且 success !== true 时抛错，所以 code === 0 且 success === false
+// 的响应不会被判为失败（未改共享的 apiCall）。
+export async function sendHeartbeat(cred, { botId, botToken } = {}, deps = {}) {
+  const uid = String(cred?.uid ?? '').trim()
+  if (!uid) throw new MoBookError('心跳需要账号 uid')
+  // 没有 _tk 就不发：心跳靠 Cookie 里的 _tk 认身份，缺了会变成一次无授权上报。
+  if (!String(cred?.tk ?? '').trim()) throw new MoBookError('心跳需要登录态（_tk）')
+  const id = Number(botId)
+  if (!Number.isFinite(id) || id <= 0) throw new MoBookError('心跳缺少 bot_id')
+  const token = String(botToken ?? '').trim()
+  if (!token) throw new MoBookError('心跳缺少 bot_token')
+  const appId = Number(cred?.appId) || APP_ID
+  const ext = {
+    _orgId: Number(cred?.orgId) || ORG_ID,
+    _domainId: DOMAIN_ID,
+    _appId: appId,
+    _userId: uid,
+    userId: uid,
+    bot_id: id,
+    bot_token: token,
+  }
+  return await apiCall(cred, '/collab-notify/heartbeat', {
+    userId: uid,
+    appId,
+    sceneId: 1,
+    // 这个 JSON 字符串就是抓包里的 ext；字段顺序与网页端实际请求逐字节一致。
+    ext: JSON.stringify(ext),
+  }, deps)
+}
+
+// ---- 连续活跃（连续签到）奖励 ----
+// 官网成长中心「活跃地图」的 3 档连续奖励：7 天 / 14 天 / 28 天。
+// 可领判定：列表里 status===1（2 = 已兑、3 = 已用）。插件只领服务端标成可领的档，
+// 不会替用户制造活跃——活跃日 = 当天完成过一次消耗墨滴的对话。
+export const ACTIVE_REWARD_TYPE = { DAY_7: 1, DAY_14: 2, DAY_28: 3 }
+export const ACTIVE_REWARD_STATUS = { CLAIMABLE: 1, REDEEMED: 2, USED: 3 }
+// 档位 type → 天数，用于卡片文案「连续活跃 7 天奖励」。
+export const ACTIVE_REWARD_DAYS = { 1: 7, 2: 14, 3: 28 }
+
+// fetchActiveStat 读连续活跃状态；userActiveStat.id 就是下面要用的 userActiveStatId。
+// 不带 platform:'web'（fetchActiveMap 里那份带 platform 的是另一条路，保持原样不动）。
+export async function fetchActiveStat(cred, deps = {}) {
+  const data = await apiCall(cred, '/activity/queryUserActiveStat', { userId: Number(cred.uid) }, deps)
+  const stat = data?.userActiveStat ?? {}
+  return {
+    id: Number(stat.id) || 0,
+    activeDays: Number(stat.activeDays) || 0,
+    redeemCounts: Number(stat.redeemCounts) || 0,
+    makeupCardCounts: Number(stat.makeupCardCounts) || 0,
+    reward: data?.userActiveReward ?? null,
+  }
+}
+
+// fetchActiveRewardList 读某次活跃统计下的奖励列表，把 ext 里的 point / makeupCardCounts 摊平。
+export async function fetchActiveRewardList(cred, userActiveStatId, deps = {}) {
+  const data = await apiCall(cred, '/activity/queryUserActiveRewardList', { userActiveStatId: Number(userActiveStatId) }, deps)
+  const rows = Array.isArray(data) ? data : (data?.list ?? [])
+  return rows.map((row) => ({
+    id: Number(row?.id) || 0,
+    type: Number(row?.type) || 0,
+    status: Number(row?.status) || 0,
+    point: Number(row?.ext?.point) || 0,
+    makeupCardCounts: Number(row?.ext?.makeupCardCounts) || 0,
+    ext: row?.ext ?? null,
+  }))
+}
+
+// redeemActiveReward 领取一档奖励；成功时 data 形如 { rewardId, ext: { point, makeupCardCounts } }。
+// 原样返回 data（调用方按 result?.ext?.point 取墨滴、result?.ext?.makeupCardCounts 取补登卡）。
+export async function redeemActiveReward(cred, { userActiveStatId, userActiveRewardId }, deps = {}) {
+  return await apiCall(cred, '/activity/redeemUserActiveReward', {
+    userActiveStatId: Number(userActiveStatId),
+    userActiveRewardId: Number(userActiveRewardId),
+  }, deps)
+}
+
 // ---- 成长计划任务 ----
 
 export const TASK_STATUS = { todo: 0, doing: 1, claimable: 2, claimed: 3 }

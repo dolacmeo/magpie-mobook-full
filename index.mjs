@@ -19,6 +19,13 @@ import {
   fetchGatewayModelIds,
   fetchLedgerTotals,
   fetchActiveMap,
+  fetchActiveStat,
+  fetchActiveRewardList,
+  redeemActiveReward,
+  ACTIVE_REWARD_TYPE,
+  ACTIVE_REWARD_STATUS,
+  ACTIVE_REWARD_DAYS,
+  sendHeartbeat,
   beijingTimeLabel,
   fetchRecordingQuota,
   fetchRecordingUsage,
@@ -964,6 +971,202 @@ async function toolCred(directory, account) {
 }
 export const SKIP_ACTIVITY_CHAT = 'skip_activity_chat'
 
+export const HEARTBEAT = 'heartbeat'
+
+// ---- 协作通知心跳：调度器 ----
+
+// 进程内登记所有插件的 heartbeater：
+//   - 宿主重载插件时，新实例会先停掉旧实例里同一账号的定时器，不会叠定时器；
+//   - 测试收尾能一次性停干净，避免残留的 60 秒定时器在测试进程里用真实 fetch 打接口。
+const heartbeaters = new Set()
+
+// stopAllHeartbeats 停掉本进程所有插件的全部心跳定时器并清空登记。
+export function stopAllHeartbeats() {
+  for (const hb of heartbeaters) {
+    try { hb.stopAll() } catch {}
+  }
+  heartbeaters.clear()
+}
+
+// heartbeatSignature 是「要不要换定时器」的比较键：只比 tk 不够——同一 uid 同一 tk 但
+// appId / platform / orgId 变了（例如本机客户端导入与 Cookie 登录交替），继续用旧作用域发就错了。
+function heartbeatSignature(cred) {
+  return [String(cred?.tk ?? ''), Number(cred?.appId) || 0, String(cred?.platform ?? ''), Number(cred?.orgId) || 0].join('|')
+}
+
+// createHeartbeater 按 uid 管理协作通知心跳的定时器（60 秒一拍上报在线状态）。
+// 与 runner 的 run.heartbeat 判活文件（见 taskRunAlive）完全是两回事，别混。
+// 踩过的坑与约束：
+//   - 定时器必须 unref()：心跳是长期存在的后台任务，不能把宿主进程吊住（宿主进程退出要干净）。
+//   - 立刻发一次，之后每 intervalMs 一次；网页端协作面板就是这个节奏。
+//   - 上一拍还没回来就跳过这一拍，绝不并发堆请求（网络慢时更不能叠）。
+//   - 同一 uid 的凭据变了（tk / appId / platform / orgId 任一）要换掉旧定时器；
+//     同一份凭据重复 track 不重复建（loader / models / usage / checkin 都可能重复调用）。
+//   - 发送失败静默吞掉（心跳不是主流程）；只有 signIn === 'expired' 才停掉该账号。
+export function createHeartbeater({ intervalMs = 60000, beat, setIntervalImpl = setInterval, clearIntervalImpl = clearInterval } = {}) {
+  const entries = new Map() // uid -> { cred, sig, timer, busy, stopped }
+  const send = typeof beat === 'function' ? beat : async () => {}
+
+  const stop = (uid) => {
+    const key = String(uid ?? '')
+    const entry = entries.get(key)
+    if (!entry) return
+    entry.stopped = true
+    entries.delete(key)
+    try { clearIntervalImpl(entry.timer) } catch {}
+  }
+
+  const beatOnce = async (key, entry) => {
+    if (entry.busy || entry.stopped) return
+    entry.busy = true
+    try {
+      await send(entry.cred)
+    } catch (error) {
+      // 只认登录态过期：其余错误（网络抖动、拿不到 bot）都静默跳过这一拍。
+      if (error?.signIn === 'expired') stop(key)
+    } finally {
+      entry.busy = false
+    }
+  }
+
+  const start = (key, cred) => {
+    const entry = { cred, sig: heartbeatSignature(cred), busy: false, stopped: false, timer: null }
+    entries.set(key, entry)
+    // 立刻发一次，不等第一拍。
+    void beatOnce(key, entry)
+    entry.timer = setIntervalImpl(() => { void beatOnce(key, entry) }, intervalMs)
+    try { entry.timer?.unref?.() } catch {}
+  }
+
+  const track = (cred) => {
+    const uid = String(cred?.uid ?? '').trim()
+    if (!uid) return
+    // 其它实例（例如宿主重载后仍在跑的旧插件）里同一 uid 的定时器先停掉，避免叠。
+    for (const other of heartbeaters) {
+      if (other === api) continue
+      try { other.stop(uid) } catch {}
+    }
+    const existing = entries.get(uid)
+    if (existing) {
+      // 同一份凭据（tk / appId / platform / orgId 都相同）：已经在跑，别重复建定时器。
+      if (existing.sig === heartbeatSignature(cred)) return
+      // 凭据变了：换掉旧定时器。
+      stop(uid)
+    }
+    start(uid, cred)
+  }
+
+  const stopAll = () => {
+    for (const key of [...entries.keys()]) stop(key)
+  }
+
+  const api = { track, stop, stopAll }
+  heartbeaters.add(api)
+  return api
+}
+
+// ---- 连续活跃奖励：自动领取 ----
+
+// 进程内按 uid 串行：checkin 每次都会跑一遍自动领取，避免并发时同一档重复领取。
+const activeRewardLocks = new Map()
+
+// activeRewardLabel 生成卡片文案里的「连续活跃 N 天奖励」。
+function activeRewardLabel(row) {
+  const days = ACTIVE_REWARD_DAYS[Number(row?.type)] || 0
+  return days ? '连续活跃 ' + days + ' 天奖励' : '连续活跃奖励'
+}
+
+// claimActiveRewardsInner 真正干活：读 stat → statId，读列表，按 type 升序领可领的档。
+// 读不到活跃状态/列表时只记一条提示就返回：奖励只是附加功能，不能把每日签到带坏。
+async function claimActiveRewardsInner(cred) {
+  const out = { notes: [], credit: 0, failed: false }
+  let stat
+  try {
+    stat = await fetchActiveStat(cred)
+  } catch (error) {
+    if (error?.signIn === 'expired') throw error
+    // 读不到活跃状态：记一条提示（否则用户看不出这个功能没跑到），但不是整次签到失败。
+    out.notes.push('连续活跃奖励：状态读取失败')
+    return out
+  }
+  const statId = Number(stat?.id) || 0
+  if (!statId) return out // 没有 statId 就没有奖励可领：静默不领
+  let rows
+  try {
+    rows = await fetchActiveRewardList(cred, statId)
+  } catch (error) {
+    if (error?.signIn === 'expired') throw error
+    out.notes.push('连续活跃奖励：状态读取失败')
+    return out
+  }
+  const claimable = rows
+    .filter((row) => [ACTIVE_REWARD_TYPE.DAY_7, ACTIVE_REWARD_TYPE.DAY_14, ACTIVE_REWARD_TYPE.DAY_28].includes(Number(row?.type))
+      && Number(row?.status) === ACTIVE_REWARD_STATUS.CLAIMABLE
+      && Number(row?.id) > 0)
+    .sort((a, b) => Number(a.type) - Number(b.type))
+  if (!claimable.length) {
+    out.notes.push('连续活跃奖励：本次无可领')
+    return out
+  }
+  for (const row of claimable) {
+    // 官网判定领取成功是 code===0 且 data 为真：apiCall 在 code===0 时原样返回 payload.data（不校验）,
+    // 所以「已被别端领掉但回 code 0 + 空 data」时 result 会是 null/空对象——必须当失败走复查，
+    // 否则会虚报本次领到的墨滴。
+    let result = null
+    let claimError = null
+    try {
+      result = await redeemActiveReward(cred, { userActiveStatId: statId, userActiveRewardId: row.id })
+      if (!result) claimError = new MoBookError('墨宝没有返回领取结果（连续活跃奖励）')
+    } catch (error) {
+      if (error?.signIn === 'expired') throw error
+      claimError = error
+    }
+    if (claimError) {
+      // 领取报错可能是被别的端抢先领掉了：重读一次列表，该行已不是「可领」就算已领取（不算失败）。
+      let now = null
+      try { now = await fetchActiveRewardList(cred, statId) } catch { now = null }
+      const latest = now ? now.find((item) => Number(item?.id) === Number(row?.id)) : null
+      if (latest && Number(latest.status) !== ACTIVE_REWARD_STATUS.CLAIMABLE) {
+        out.notes.push(activeRewardLabel(row) + '：已领取')
+      } else {
+        out.failed = true
+        out.notes.push(activeRewardLabel(row) + '领取失败：' + (claimError?.message ?? claimError))
+      }
+      continue
+    }
+    // 墨滴/补登卡只认服务端返回的 ext，不回退列表行里的值——列表行只是领取前的快照。
+    // result 为真但没有 ext：服务端没报数，只记「已领取」，credit 不加（宁少报不虚报）。
+    const point = Number(result?.ext?.point) || 0
+    const cards = Number(result?.ext?.makeupCardCounts) || 0
+    out.credit += point
+    if (point <= 0 && cards <= 0) {
+      out.notes.push(activeRewardLabel(row) + '：已领取')
+      continue
+    }
+    const bits = []
+    if (point > 0) bits.push('+' + point + ' 墨滴')
+    if (cards > 0) bits.push('+' + cards + ' 张补登卡')
+    out.notes.push(activeRewardLabel(row) + (bits.length ? ' ' + bits.join(' · ') : ''))
+  }
+  return out
+}
+
+// claimActiveRewards 自动领取连续活跃奖励（导出以便单测）。
+// 返回 { notes, credit, failed }：credit 是本次领到的墨滴（补登卡只进 notes）。
+// 串行队列：同一 uid 的多次调用排队执行；队列里只留「完成」信号，避免拒绝污染后续。
+export async function claimActiveRewards(cred) {
+  const uid = String(cred?.uid ?? '').trim()
+  if (!uid) return { notes: [], credit: 0, failed: false }
+  const prev = activeRewardLocks.get(uid) ?? Promise.resolve()
+  const run = prev.then(() => claimActiveRewardsInner(cred), () => claimActiveRewardsInner(cred))
+  const tail = run.catch(() => {})
+  activeRewardLocks.set(uid, tail)
+  tail.then(() => {
+    if (activeRewardLocks.get(uid) === tail) activeRewardLocks.delete(uid)
+  })
+  return run
+}
+
 // 老凭据/登录时没拿到 key 的账号：首次用到时按桌面作用域自动补取一次，放内存里缓存 10 分钟。
 // 取不到也记一笔（60 秒内不再重试）：宁可当次失败，也不要每个请求都去撞一次接口。
 const lazyKeys = new Map()
@@ -1161,6 +1364,32 @@ export const MoBookAuthPlugin = async ({ magpie, directory } = {}) => {
       return true
     }
   }
+  // 协作通知心跳：默认开启，只上报在线状态（不产生对话、不花墨滴）。
+  // 与成长计划 runner 的 run.heartbeat 判活文件无关，别混。
+  const heartbeater = createHeartbeater({
+    intervalMs: 60000,
+    beat: async (cred) => {
+      // 开关每一拍都查一次：关掉后每拍直接跳过、不再发请求；定时器保留，重新打开即恢复。
+      if (magpie?.option?.(PROVIDER_ID, HEARTBEAT) === false) return
+      // 每一拍现取 bot（ensureBot 有 60 秒缓存）；拿不到 bot 就跳过这一拍。
+      // 但登录态过期要原样抛给 beatOnce（它会停掉该账号）：最常见的过期路径是
+      // getBotListV3 先回 401，若这里也 catch 成 null，定时器就会一直拿死 tk 每 60 秒打接口。
+      const bot = await ensureBot(cred).catch((error) => {
+        if (error?.signIn === 'expired') throw error
+        return null
+      })
+      if (!bot) return
+      await sendHeartbeat(cred, { botId: bot.id, botToken: bot.token })
+    },
+  })
+  // 尽力而为：任何异常都不能影响原逻辑（loader / usage / checkin）。
+  const trackHeartbeat = (cred) => {
+    try {
+      if (magpie?.option?.(PROVIDER_ID, HEARTBEAT) === false) return
+      if (!cred?.uid || !cred?.tk) return
+      heartbeater.track(cred)
+    } catch {}
+  }
   return {
     config: async (config) => {
       config.provider ??= {}
@@ -1182,6 +1411,9 @@ export const MoBookAuthPlugin = async ({ magpie, directory } = {}) => {
         let cred = credOf(auth)
         const fallback = provider?.models ?? bootstrapModels()
         if (!cred) return fallback
+        // 取模型也是「第一次见到已登录账号」的时机：OpenCode 2.x 没有 magpie、也不会走 usage/checkin
+        // 面板，只有这里能稳定地把心跳登记起来；放在补 Key 之前，尽早开始、也不与现有逻辑抢。
+        trackHeartbeat(cred)
         // 老凭据可能没存 API Key：这里也补一次（10 分钟缓存），否则「显示全部模型」会静默只列 23 个。
         cred = await ensureApiKey(cred)
         try {
@@ -1218,6 +1450,13 @@ export const MoBookAuthPlugin = async ({ magpie, directory } = {}) => {
           key: SKIP_ACTIVITY_CHAT,
           label: '签到时不发活跃对话',
           description: '签到流程默认会用一次短对话把“活跃地图”记成活跃（会花 1-5 墨滴），打开这个开关就跳过。',
+        },
+        {
+          key: HEARTBEAT,
+          label: '协作通知心跳（每 60 秒上报在线状态）',
+          description:
+            '与官网协作面板打开时发送的是同一条心跳（/collab-notify/heartbeat）：登录后立刻发一次，之后每 60 秒一次。' +
+            '只上报在线状态，不产生对话、不消耗墨滴。默认开启。',
         },
       ],
       methods: [
@@ -1427,6 +1666,8 @@ export const MoBookAuthPlugin = async ({ magpie, directory } = {}) => {
         }
         // 老凭据里可能没存 key（登录时还是按网页作用域取的），这里自动补一次并缓存 10 分钟。
         cred = await ensureApiKey(cred)
+        // 拿到 cred 后顺便上报一次协作通知心跳（尽力而为，失败也不影响对话）。
+        trackHeartbeat(cred)
         // 有桌面客户端的 API Key 就走原生 OpenAI 网关：真流式、有 token 用量。
         if (cred.apiKey) {
           return {
@@ -1464,6 +1705,8 @@ export const MoBookAuthPlugin = async ({ magpie, directory } = {}) => {
         const auth = await getAuth()
         const cred = credOf(auth)
         if (!cred?.tk) return { error: '未登录墨宝', signIn: 'kept' }
+        // 读用量是一次“面板打开”的时机，正好同步一次协作通知心跳（尽力而为）。
+        trackHeartbeat(cred)
         let balance
         try {
           balance = await fetchBalance(cred)
@@ -1584,6 +1827,9 @@ export const MoBookAuthPlugin = async ({ magpie, directory } = {}) => {
         if (!cred.uid) {
           try { cred.uid = String((await fetchUser(cred)).id ?? '') } catch {}
         }
+        // 签到也是“面板打开”的时机：顺手补一次协作通知心跳（尽力而为）。
+        // 放在 uid 解析之后：老凭据里没有 uid 时也要能登记上心跳。
+        trackHeartbeat(cred)
         // 两个线程同时起：签到流程照旧，成长计划任务交给后台 runner（互不等待、互不干扰）。
         // 当天任务已经在 done.json 里标成全部完成，就不再起任务线程。
         const paths = cred.uid ? taskPaths(cred.uid) : null
@@ -1607,75 +1853,95 @@ export const MoBookAuthPlugin = async ({ magpie, directory } = {}) => {
           if (error?.signIn === 'expired') throw error
           return { outcome: 'failed', message: error?.message ?? '签到活动读取失败' }
         }
-        if (!activity) return { outcome: 'inactive', message: '墨宝当前没有进行中的签到活动' }
         const notes = []
         let credit = 0
-        // 签到本身由服务端管（一天只让领一次），签到线程与后台 runner 各领一次，
-        // 多出来的那次会被服务端拒掉——不会多花钱。所以这里不额外加锁：
-        // 加了反而会挡住当天的重试（例如第一次网络失败后还想再试）。
-        // 真正会双花墨滴的是下面那条活跃对话，服务端不管，交给当天的标记管。
-        if (activity.claimedToday) {
-          notes.push('今日已签到（本期 ' + activity.claimedDays + ' 天 / 已领 ' + activity.totalClaimed + ' 墨滴）')
+        // 每日签到与连续活跃奖励互相独立：没有签到活动时也要照常跑 claimActiveRewards，
+        // 不能因为「没有活动」就提前返回、把连续奖励一起跳过；其余流程（任务同步、活跃对话）
+        // 在没有签到活动时保持现状不跑。
+        if (!activity) {
+          notes.push('墨宝当前没有进行中的签到活动')
         } else {
-          const before = activity
-          let claimError = null
-          await claimCheckin(cred, activity.activityId).catch((error) => {
-            if (error?.signIn === 'expired') throw error
-            claimError = error
-          })
-          // 复查一次再定性：领取成功、或另一条线程（后台 runner）刚刚先领掉了，都算签到成功。
-          // 只有复查确认「今天仍未签到、总额也没涨」才是真的失败——否则两个线程抢着领时,
-          // 抢输的那一方会把一条「签到请求失败」写进卡片（这正是 1.16.0 想消掉的现象）。
-          const after = await checkinActivity(cred).catch(() => null)
-          const gained = after ? Math.max(0, after.totalClaimed - before.totalClaimed) : 0
-          if (gained > 0) {
-            credit += gained
-            notes.push('签到 +' + gained + ' 墨滴')
-          } else if (after?.claimedToday === true) {
-            notes.push(claimError ? '签到已由后台任务完成' : '签到已提交')
-          } else if (claimError) {
-            notes.push('签到请求失败：' + (claimError?.message ?? claimError))
+          // 签到本身由服务端管（一天只让领一次），签到线程与后台 runner 各领一次，
+          // 多出来的那次会被服务端拒掉——不会多花钱。所以这里不额外加锁：
+          // 加了反而会挡住当天的重试（例如第一次网络失败后还想再试）。
+          // 真正会双花墨滴的是下面那条活跃对话，服务端不管，交给当天的标记管。
+          if (activity.claimedToday) {
+            notes.push('今日已签到（本期 ' + activity.claimedDays + ' 天 / 已领 ' + activity.totalClaimed + ' 墨滴）')
           } else {
-            notes.push('签到已提交')
-          }
-          // 签到失败不重试第二次（服务端一天只让领一次，重试也是白请求）。
-        }
-        let tasks = { joined: [], claimed: [], credit: 0, total: 0 }
-        try {
-          tasks = await syncTasks(cred)
-        } catch (error) {
-          if (error?.signIn === 'expired') throw error
-          notes.push('任务同步失败：' + (error?.message ?? error))
-        }
-        credit += tasks.credit
-        if (tasks.claimed.length) notes.push('领取任务奖励 ' + tasks.claimed.length + ' 项（+' + tasks.credit + ' 墨滴）')
-        if (tasks.joined.length) notes.push('已领取任务 ' + tasks.joined.length + ' 项待完成')
-        if (recordActivity()) {
-          // 活跃对话是真正花钱的那一步（服务端不管一天几次），后台 runner 也会做，
-          // 两个进程都做一遍 = 双倍墨滴。用当天的标记决定谁来做：
-          //   - 拿不到 → 今天已经有人做了，跳过；
-          //   - 拿得到 → 做；只有真的发出去了才留下标记，失败要释放（今天还能重试）。
-          const activityClaim = claimDaily(paths?.dir, 'activity')
-          try {
-            if (!activityClaim) {
-              notes.push('活跃地图：今日已活跃，跳过打卡对话')
-            } else if (await isActiveToday(cred).catch(() => false)) {
-              // 活跃地图打卡前先查今天是否已经活跃：已经是当日活跃就跳过对话，省一笔墨滴。
-              notes.push('活跃地图：今日已活跃，跳过打卡对话')
+            const before = activity
+            let claimError = null
+            await claimCheckin(cred, activity.activityId).catch((error) => {
+              if (error?.signIn === 'expired') throw error
+              claimError = error
+            })
+            // 复查一次再定性：领取成功、或另一条线程（后台 runner）刚刚先领掉了，都算签到成功。
+            // 只有复查确认「今天仍未签到、总额也没涨」才是真的失败——否则两个线程抢着领时,
+            // 抢输的那一方会把一条「签到请求失败」写进卡片（这正是 1.16.0 想消掉的现象）。
+            const after = await checkinActivity(cred).catch(() => null)
+            const gained = after ? Math.max(0, after.totalClaimed - before.totalClaimed) : 0
+            if (gained > 0) {
+              credit += gained
+              notes.push('签到 +' + gained + ' 墨滴')
+            } else if (after?.claimedToday === true) {
+              notes.push(claimError ? '签到已由后台任务完成' : '签到已提交')
+            } else if (claimError) {
+              notes.push('签到请求失败：' + (claimError?.message ?? claimError))
             } else {
-              const act = await recordActivityChat(cred)
-              notes.push(act.active ? '活跃地图：今日已活跃' : '活跃地图：对话已发，但今天仍未标记活跃')
-              if (!act.active) activityClaim.release()
+              notes.push('签到已提交')
             }
+            // 签到失败不重试第二次（服务端一天只让领一次，重试也是白请求）。
+          }
+        }
+        if (activity) {
+          let tasks = { joined: [], claimed: [], credit: 0, total: 0 }
+          try {
+            tasks = await syncTasks(cred)
           } catch (error) {
             if (error?.signIn === 'expired') throw error
-            notes.push('活跃对话失败：' + (error?.message ?? error))
-            activityClaim?.release()
+            notes.push('任务同步失败：' + (error?.message ?? error))
+          }
+          credit += tasks.credit
+          if (tasks.claimed.length) notes.push('领取任务奖励 ' + tasks.claimed.length + ' 项（+' + tasks.credit + ' 墨滴）')
+          if (tasks.joined.length) notes.push('已领取任务 ' + tasks.joined.length + ' 项待完成')
+          if (recordActivity()) {
+            // 活跃对话是真正花钱的那一步（服务端不管一天几次），后台 runner 也会做，
+            // 两个进程都做一遍 = 双倍墨滴。用当天的标记决定谁来做：
+            //   - 拿不到 → 今天已经有人做了，跳过；
+            //   - 拿得到 → 做；只有真的发出去了才留下标记，失败要释放（今天还能重试）。
+            const activityClaim = claimDaily(paths?.dir, 'activity')
+            try {
+              if (!activityClaim) {
+                notes.push('活跃地图：今日已活跃，跳过打卡对话')
+              } else if (await isActiveToday(cred).catch(() => false)) {
+                // 活跃地图打卡前先查今天是否已经活跃：已经是当日活跃就跳过对话，省一笔墨滴。
+                notes.push('活跃地图：今日已活跃，跳过打卡对话')
+              } else {
+                const act = await recordActivityChat(cred)
+                notes.push(act.active ? '活跃地图：今日已活跃' : '活跃地图：对话已发，但今天仍未标记活跃')
+                if (!act.active) activityClaim.release()
+              }
+            } catch (error) {
+              if (error?.signIn === 'expired') throw error
+              notes.push('活跃对话失败：' + (error?.message ?? error))
+              activityClaim?.release()
+            }
           }
         }
+        // 活跃打卡之后自动领取连续活跃（连续签到）奖励。只领服务端标记为可领的档，
+        // 不替用户制造活跃（活跃日 = 当天完成过一次消耗墨滴的对话）。
+        // claimActiveRewards 内部按 uid 串行，避免并发时同一档重复领取；
+        // 也不放进 task-runner.mjs：runner 与这里的签到线程是跨进程的两套，重复领取没意义。
+        const rewards = await claimActiveRewards(cred)
+        for (const note of rewards.notes) notes.push(note)
+        credit += rewards.credit
         if (taskNote) notes.push(taskNote)
         const message = notes.join('；')
+        // 末尾定性：任一档连续奖励失败 → failed（message 保留每日签到、任务、活跃、连续奖励各自的 notes）。
+        // 失败时不带 credit：避免宿主把部分成功当成已领；真实结果都在 message 里。
+        if (rewards.failed) return { outcome: 'failed', message }
         if (credit > 0) return { outcome: 'claimed', credit, message }
+        // 没有签到活动、也没有可领的连续奖励：按 inactive 报（有活动才是 done）。
+        if (!activity) return { outcome: 'inactive', message }
         return { outcome: 'done', message }
       },
     },

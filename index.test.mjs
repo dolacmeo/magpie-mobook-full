@@ -1,4 +1,4 @@
-import test, { beforeEach } from 'node:test'
+import test, { afterEach, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 
@@ -16,6 +16,7 @@ import {
   readClientState,
   fetchApiKeyConfig,
   fetchFlowPages,
+  sendHeartbeat,
   apiCall,
   ensureBot,
   loginBySms,
@@ -33,7 +34,7 @@ import {
   cleanupStaleScheduledTasks,
   deleteSession,
 } from './api.mjs'
-import { MoBookAuthPlugin, SHOW_ALL_MODELS, SIGN_IN_PAGE, accountNameOf, credOf, chatFetch, gatewayFetch, imageModels, speechModels, imageSizeFor, normalizeChatPayload, setDeviceDetector, setLocalClientAccount, setTaskRoot, setTaskRunner, sseModelRewriter, startTaskRun, taskPaths, taskRunAlive as taskRunAlivePublic } from './index.mjs'
+import { MoBookAuthPlugin, SHOW_ALL_MODELS, HEARTBEAT, SIGN_IN_PAGE, accountNameOf, credOf, chatFetch, createHeartbeater, stopAllHeartbeats, claimActiveRewards, gatewayFetch, imageModels, speechModels, imageSizeFor, normalizeChatPayload, setDeviceDetector, setLocalClientAccount, setTaskRoot, setTaskRunner, sseModelRewriter, startTaskRun, taskPaths, taskRunAlive as taskRunAlivePublic } from './index.mjs'
 import { clearBotCache } from './api.mjs'
 import { dayKey, readDoneAt, taskProgressText, writeDoneAt } from './task-state.mjs'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -51,6 +52,9 @@ setTaskRunner(() => true)
 // bot 缓存是进程内的（见 api.mjs 的 BOT_CACHE_TTL）：不同用例用同一个 uid 造不同的桩，
 // 缓存会串味。每个用例前清一次，免得「上一个用例的 bot」跑到下一个用例里去。
 beforeEach(() => clearBotCache())
+// 协作通知心跳的定时器是 unref 的后台任务；每个用例结束后统一停掉，免得残留的 60 秒定时器
+// 在测试进程里用真实 fetch 打接口（整套测试一旦跑超过 60 秒就会踩到）。
+afterEach(() => stopAllHeartbeats())
 
 // 2026-11-24 在网页端抓到的一次真实 /chat/chat_service 请求的**形状**（字段与取值结构）。
 // bot_token 换成合成值：原抓包令牌是凭据，不该留在仓库里。
@@ -505,20 +509,20 @@ test('curatedModels 用实时倍率覆盖启动值，且不夹带旧字段', () 
 })
 test('短信验证码：手机号与验证码先本地校验，再请求墨宝', async () => {
   await assert.rejects(() => sendSmsCode('123'), /手机号/)
-  await assert.rejects(() => loginBySms('13800138000', ''), /验证码/)
+  await assert.rejects(() => loginBySms('13800000000', ''), /验证码/)
   const { fetchImpl, calls } = mockFetch({
     '/user/verifyConfig': { code: 0, success: true, data: { captchaEnable: false } },
     '/user/generateCode': { code: 0, success: true, data: true },
     '/user/login': { code: 0, success: true, data: { token: 'puNEW', userId: 6810 } },
   })
-  await sendSmsCode('138 0013 8000', { fetchImpl })
-  const login = await loginBySms('13800138000', '123456', { fetchImpl })
+  await sendSmsCode('13800000000', { fetchImpl })
+  const login = await loginBySms('13800000000', '123456', { fetchImpl })
   assert.equal(login.token, 'puNEW')
   assert.equal(login.uid, '6810')
   assert.equal(login.channel, INVITE_CHANNEL)
   assert.equal(login.isNewUser, false)
   const gen = calls.find((c) => c.path === '/user/generateCode')
-  assert.equal(gen.body.mobileNo, '13800138000')
+  assert.equal(gen.body.mobileNo, '13800000000')
   const loginCall = calls.find((c) => c.path === '/user/login')
   assert.equal(loginCall.body.verificationCode, '123456')
   assert.equal(loginCall.body.channel, INVITE_CHANNEL)
@@ -2062,4 +2066,818 @@ test('设备兜底：硬件探测失败时用持久种子，指纹稳定且按�
   const b = await resolveDevice({ uid: '42', detect: failing, fallbackSeed: 'seed-other' })
   assert.notEqual(a1.fingerprint, b.fingerprint)
   assert.match(a1.botName, /^DESKTOP-[A-Z0-9]{7}$/)
+})
+
+// ---- 协作通知心跳 ----
+// 与成长计划 runner 的 run.heartbeat 判活文件（taskRunAlive）无关：这里全部是
+// POST /collab-notify/heartbeat 的在线心跳。
+
+test('心跳：请求体符合抓包契约（字符串 userId、ext 为 JSON 字符串、bot_id 数字）且 signOf 复算一致', async () => {
+  let captured = null
+  const fetchImpl = async (url, init) => {
+    captured = { url: String(url), headers: init.headers, body: JSON.parse(String(init.body)) }
+    return new Response(JSON.stringify({ code: 0, success: true, data: { ok: true } }), { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  await sendHeartbeat({ tk: 'puHB', uid: '6810', orgId: 1000, appId: 40 }, { botId: 12331, botToken: 'btk_hb' }, { fetchImpl })
+  assert.ok(captured, '发了心跳请求')
+  const pathname = new URL(captured.url).pathname
+  assert.equal(pathname, '/collab-notify/heartbeat')
+  const body = captured.body
+  // 外层：userId 必须是字符串（数字会让 sign 对不上抓包），appId 数字、sceneId 1、ext 字符串。
+  assert.equal(typeof body.userId, 'string')
+  assert.equal(body.userId, '6810')
+  assert.equal(body.appId, 40)
+  assert.equal(body.sceneId, 1)
+  assert.equal(typeof body.ext, 'string')
+  // apiCall 自动补的四个数字 meta。
+  assert.equal(body._orgId, 1000)
+  assert.equal(body._domainId, 1000)
+  assert.equal(body._appId, 40)
+  assert.equal(body._userId, 6810)
+  // ext 里的字段与抓包一致：_userId / userId 字符串，bot_id 数字。
+  const ext = JSON.parse(body.ext)
+  assert.deepEqual(ext, {
+    _orgId: 1000,
+    _domainId: 1000,
+    _appId: 40,
+    _userId: '6810',
+    userId: '6810',
+    bot_id: 12331,
+    bot_token: 'btk_hb',
+  })
+  assert.equal(typeof ext.bot_id, 'number')
+  // 用 signOf 离线复算签名：必须与请求头里的 sign 逐字节一致。
+  const timestamp = Number(captured.headers.timestamp)
+  assert.equal(captured.headers.sign, signOf(body, timestamp, pathname))
+})
+
+test('心跳：缺 uid / _tk / botId / botToken 时抛 MoBookError', async () => {
+  const noop = async () => new Response('{}', { status: 200 })
+  await assert.rejects(() => sendHeartbeat({ tk: 't' }, { botId: 1, botToken: 'x' }, { fetchImpl: noop }), /uid/)
+  // 有 uid 但没有 _tk 也不发：心跳靠 _tk 认身份，缺了会变成无授权上报。
+  await assert.rejects(() => sendHeartbeat({ uid: '1' }, { botId: 1, botToken: 'x' }, { fetchImpl: noop }), /_tk/)
+  await assert.rejects(() => sendHeartbeat({ tk: 't', uid: '1' }, { botToken: 'x' }, { fetchImpl: noop }), /bot_id/)
+  await assert.rejects(() => sendHeartbeat({ tk: 't', uid: '1' }, { botId: 1 }, { fetchImpl: noop }), /bot_token/)
+})
+
+// ---- 心跳调度器 ----
+
+// fakeClock 用可控的 setInterval/clearInterval 替身：返回的 handle 上能手动触发一拍，
+// 并记录 unref 是否被调用（unref 是「不吊住宿主进程」的唯一证据）。
+function fakeClock() {
+  const intervals = []
+  const cleared = []
+  const setIntervalImpl = (cb, ms) => {
+    const handle = { cb, ms, unrefCalled: false, unref() { this.unrefCalled = true } }
+    intervals.push(handle)
+    return handle
+  }
+  const clearIntervalImpl = (handle) => { cleared.push(handle) }
+  return { intervals, cleared, setIntervalImpl, clearIntervalImpl }
+}
+// 让 promise 链（立即发出的那一拍）跑完。
+const flushBeats = async () => { for (let i = 0; i < 4; i += 1) await Promise.resolve() }
+
+test('心跳调度：track 立刻发一次、每 60 秒一拍、定时器 unref', async () => {
+  const clock = fakeClock()
+  let beats = 0
+  const hb = createHeartbeater({ beat: async () => { beats += 1 }, setIntervalImpl: clock.setIntervalImpl, clearIntervalImpl: clock.clearIntervalImpl })
+  hb.track({ uid: '1', tk: 'a' })
+  await flushBeats()
+  assert.equal(beats, 1, 'track 后立刻发一次')
+  assert.equal(clock.intervals.length, 1)
+  assert.equal(clock.intervals[0].ms, 60000, '默认 60 秒一拍')
+  assert.equal(clock.intervals[0].unrefCalled, true, '定时器必须 unref')
+  clock.intervals[0].cb()
+  await flushBeats()
+  assert.equal(beats, 2, '到点再发一次')
+  hb.stopAll()
+  assert.equal(clock.cleared.length, 1)
+})
+
+test('心跳调度：上一拍没回来就跳过（不并发）', async () => {
+  const clock = fakeClock()
+  let resolveBeat
+  let beats = 0
+  const hb = createHeartbeater({
+    beat: () => { beats += 1; return new Promise((r) => { resolveBeat = r }) },
+    setIntervalImpl: clock.setIntervalImpl,
+    clearIntervalImpl: clock.clearIntervalImpl,
+  })
+  hb.track({ uid: '1', tk: 'a' })
+  await flushBeats()
+  assert.equal(beats, 1)
+  // 第一拍还挂着：再触发两拍都不该发。
+  clock.intervals[0].cb()
+  clock.intervals[0].cb()
+  await flushBeats()
+  assert.equal(beats, 1, '不并发')
+  resolveBeat()
+  await flushBeats()
+  clock.intervals[0].cb()
+  await flushBeats()
+  assert.equal(beats, 2, '上一拍回来后才发下一拍')
+  hb.stopAll()
+})
+
+test('心跳调度：同 tk 重复 track 不重复建，换 tk 换定时器', async () => {
+  const clock = fakeClock()
+  const hb = createHeartbeater({ beat: async () => {}, setIntervalImpl: clock.setIntervalImpl, clearIntervalImpl: clock.clearIntervalImpl })
+  hb.track({ uid: '1', tk: 'a' })
+  hb.track({ uid: '1', tk: 'a' })
+  await flushBeats()
+  assert.equal(clock.intervals.length, 1, '同一 tk 不重复建定时器')
+  hb.track({ uid: '1', tk: 'b' })
+  await flushBeats()
+  assert.equal(clock.intervals.length, 2, '换 tk 建新定时器')
+  assert.equal(clock.cleared.length, 1)
+  assert.equal(clock.cleared[0], clock.intervals[0], '旧定时器被清掉')
+  hb.stopAll()
+})
+
+test('心跳调度：signIn expired 停掉该账号', async () => {
+  const clock = fakeClock()
+  let calls = 0
+  const hb = createHeartbeater({
+    beat: async () => { calls += 1; const error = new Error('expired'); error.signIn = 'expired'; throw error },
+    setIntervalImpl: clock.setIntervalImpl,
+    clearIntervalImpl: clock.clearIntervalImpl,
+  })
+  hb.track({ uid: '1', tk: 'a' })
+  await flushBeats()
+  assert.equal(calls, 1)
+  assert.equal(clock.cleared.length, 1, 'expired 时停掉定时器')
+  clock.intervals[0].cb()
+  await flushBeats()
+  assert.equal(calls, 1, '停掉后不再发')
+})
+
+test('心跳调度：普通发送失败静默吞掉、不停止', async () => {
+  const clock = fakeClock()
+  let calls = 0
+  const hb = createHeartbeater({
+    beat: async () => { calls += 1; throw new Error('network down') },
+    setIntervalImpl: clock.setIntervalImpl,
+    clearIntervalImpl: clock.clearIntervalImpl,
+  })
+  hb.track({ uid: '1', tk: 'a' })
+  await flushBeats()
+  clock.intervals[0].cb()
+  await flushBeats()
+  assert.equal(calls, 2, '失败不阻止下一拍')
+  assert.equal(clock.cleared.length, 0, '非 expired 不停止')
+  hb.stopAll()
+})
+
+test('心跳：开关中途关掉后，已建的定时器不再发送', async () => {
+  let enabled = true
+  let heartbeats = 0
+  const { fetchImpl } = mockFetch({
+    '/organization/getBotListV3': { code: 0, success: true, data: [{ id: 7, token: 'btk-7' }] },
+    '/collab-notify/heartbeat': () => { heartbeats += 1; return { code: 0, success: true, data: {} } },
+    '/point/getUserPointAccount': { code: 0, success: true, data: { id: 1, pointAmount: 0 } },
+    '/point/getUserPointFlowInfo': { code: 0, success: true, data: { totalCount: 0, list: [] } },
+    '/resource/getRecordingDurationConfig': { code: 0, success: true, data: { freeDurationSeconds: 0 } },
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: { activeDays: 0 } } },
+    '/activity/queryUserActiveList': { code: 0, success: true, data: [] },
+  })
+  const originalFetch = globalThis.fetch
+  const originalSetInterval = globalThis.setInterval
+  const originalClearInterval = globalThis.clearInterval
+  const intervals = []
+  const settle = () => new Promise((r) => setTimeout(r, 0))
+  globalThis.fetch = fetchImpl
+  // 用可控的定时器替身接住插件建的心跳定时器，才能手动触发“下一拍”。
+  globalThis.setInterval = (cb, ms) => { const handle = { cb, ms, unref() {} }; intervals.push(handle); return handle }
+  globalThis.clearInterval = () => {}
+  try {
+    const plugin = await MoBookAuthPlugin({ magpie: { option: (provider, key) => (key === HEARTBEAT ? enabled : false) } })
+    await plugin.auth.usage(async () => ({ type: 'api', metadata: { tk: 'pu', uid: '6820' } }))
+    await settle()
+    assert.equal(intervals.length, 1, '建了一个心跳定时器')
+    assert.equal(heartbeats, 1, '开启时立刻发一次')
+    // 用户在设置里关掉：已建的定时器下一拍不该再发。
+    enabled = false
+    intervals[0].cb()
+    await settle()
+    assert.equal(heartbeats, 1, '关掉后这一拍不发')
+    // 再打开：恢复发送。
+    enabled = true
+    intervals[0].cb()
+    await settle()
+    assert.equal(heartbeats, 2, '重新打开后恢复')
+  } finally {
+    globalThis.fetch = originalFetch
+    globalThis.setInterval = originalSetInterval
+    globalThis.clearInterval = originalClearInterval
+  }
+})
+
+// ---- 心跳：真实接线与调度补充 ----
+
+// withFakeHeartbeatTimers 把 global 的 setInterval/clearInterval 换成可控替身：
+// createHeartbeater 的默认参数在调用时求值，所以插件工厂里建的心跳会捕获到它们。
+function withFakeHeartbeatTimers() {
+  const intervals = []
+  const cleared = []
+  const originalSetInterval = globalThis.setInterval
+  const originalClearInterval = globalThis.clearInterval
+  globalThis.setInterval = (cb, ms) => { const handle = { cb, ms, unref() {} }; intervals.push(handle); return handle }
+  globalThis.clearInterval = (handle) => { cleared.push(handle) }
+  return {
+    intervals,
+    cleared,
+    restore() {
+      globalThis.setInterval = originalSetInterval
+      globalThis.clearInterval = originalClearInterval
+    },
+  }
+}
+const heartbeatSettle = () => new Promise((r) => setTimeout(r, 0))
+// baseUsageRoutes 是 plugin.auth.usage 需要的只读接口桩（顺带 mock 活跃地图两个接口，别靠 404 兜底）。
+function baseUsageRoutes() {
+  return {
+    '/point/getUserPointAccount': { code: 0, success: true, data: { id: 1, pointAmount: 0 } },
+    '/point/getUserPointFlowInfo': { code: 0, success: true, data: { totalCount: 0, list: [] } },
+    '/resource/getRecordingDurationConfig': { code: 0, success: true, data: { freeDurationSeconds: 0 } },
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: { activeDays: 0 } } },
+    '/activity/queryUserActiveList': { code: 0, success: true, data: [] },
+  }
+}
+
+test('心跳调度：多账号各一个定时器，停一个不影响另一个', async () => {
+  const clock = fakeClock()
+  const beats = []
+  const hb = createHeartbeater({ beat: async (cred) => { beats.push(cred.uid) }, setIntervalImpl: clock.setIntervalImpl, clearIntervalImpl: clock.clearIntervalImpl })
+  hb.track({ uid: 'acct-a', tk: 'ta' })
+  hb.track({ uid: 'acct-b', tk: 'tb' })
+  await flushBeats()
+  assert.equal(clock.intervals.length, 2, '两个账号各一个定时器')
+  assert.deepEqual([...beats].sort(), ['acct-a', 'acct-b'])
+  hb.stop('acct-a')
+  assert.equal(clock.cleared.length, 1)
+  clock.intervals[0].cb()
+  clock.intervals[1].cb()
+  await flushBeats()
+  assert.equal(beats.filter((x) => x === 'acct-a').length, 1, '停掉的账号不再发')
+  assert.equal(beats.filter((x) => x === 'acct-b').length, 2, '另一个账号照常发')
+  hb.stopAll()
+})
+
+test('心跳调度：新实例 track 同一 uid 会先停掉旧实例的定时器（宿主重载不叠）', async () => {
+  const clock1 = fakeClock()
+  const clock2 = fakeClock()
+  const hb1 = createHeartbeater({ beat: async () => {}, setIntervalImpl: clock1.setIntervalImpl, clearIntervalImpl: clock1.clearIntervalImpl })
+  const hb2 = createHeartbeater({ beat: async () => {}, setIntervalImpl: clock2.setIntervalImpl, clearIntervalImpl: clock2.clearIntervalImpl })
+  hb1.track({ uid: 'reload-acct', tk: 't' })
+  await flushBeats()
+  assert.equal(clock1.intervals.length, 1)
+  hb2.track({ uid: 'reload-acct', tk: 't' })
+  await flushBeats()
+  assert.equal(clock1.cleared.length, 1, '旧实例同一 uid 的定时器被停掉')
+  assert.equal(clock2.intervals.length, 1)
+  hb1.stopAll()
+  hb2.stopAll()
+})
+
+test('心跳调度：换 tk 后新定时器用新凭据发', async () => {
+  const clock = fakeClock()
+  const tokens = []
+  const hb = createHeartbeater({ beat: async (cred) => { tokens.push(cred.tk) }, setIntervalImpl: clock.setIntervalImpl, clearIntervalImpl: clock.clearIntervalImpl })
+  hb.track({ uid: 'swap-tk', tk: 'old' })
+  await flushBeats()
+  hb.track({ uid: 'swap-tk', tk: 'new' })
+  await flushBeats()
+  assert.equal(clock.intervals.length, 2)
+  assert.equal(clock.cleared.length, 1)
+  clock.intervals[1].cb()
+  await flushBeats()
+  assert.deepEqual(tokens, ['old', 'new', 'new'], '新定时器带新 tk')
+  hb.stopAll()
+})
+
+test('心跳调度：expired 停掉后同一 uid 的新 tk 能重建', async () => {
+  const clock = fakeClock()
+  const tokens = []
+  const hb = createHeartbeater({
+    beat: async (cred) => {
+      if (cred.tk === 'dead') { const error = new Error('expired'); error.signIn = 'expired'; throw error }
+      tokens.push(cred.tk)
+    },
+    setIntervalImpl: clock.setIntervalImpl,
+    clearIntervalImpl: clock.clearIntervalImpl,
+  })
+  hb.track({ uid: 'revive', tk: 'dead' })
+  await flushBeats()
+  assert.equal(clock.cleared.length, 1, '过期后定时器被停掉')
+  hb.track({ uid: 'revive', tk: 'fresh' })
+  await flushBeats()
+  assert.equal(clock.intervals.length, 2, '新 tk 重建了定时器')
+  assert.deepEqual(tokens, ['fresh'])
+  hb.stopAll()
+})
+
+test('心跳调度：同一 uid 同一 tk 但 appId / platform / orgId 变了会换定时器', async () => {
+  const clock = fakeClock()
+  const hb = createHeartbeater({ beat: async () => {}, setIntervalImpl: clock.setIntervalImpl, clearIntervalImpl: clock.clearIntervalImpl })
+  hb.track({ uid: 'scope-acct', tk: 'same', appId: 40, platform: 'web', orgId: 1000 })
+  hb.track({ uid: 'scope-acct', tk: 'same', appId: 40, platform: 'web', orgId: 1000 })
+  await flushBeats()
+  assert.equal(clock.intervals.length, 1, '同作用域不重复建定时器')
+  // 本机客户端导入（desktop/200）与 Cookie（web/40）交替：凭据变了要换定时器。
+  hb.track({ uid: 'scope-acct', tk: 'same', appId: 200, platform: 'desktop', orgId: 1000 })
+  await flushBeats()
+  assert.equal(clock.intervals.length, 2, '作用域变了要换定时器')
+  assert.equal(clock.cleared.length, 1)
+  hb.stopAll()
+})
+
+test('心跳：bot 列表为空时跳过这一拍且不抛', async () => {
+  const clock = withFakeHeartbeatTimers()
+  const { fetchImpl } = mockFetch({ ...baseUsageRoutes(), '/organization/getBotListV3': { code: 0, success: true, data: [] } })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const plugin = await MoBookAuthPlugin({})
+    await plugin.auth.usage(async () => ({ type: 'api', metadata: { tk: 'pu', uid: '6830' } }))
+    await heartbeatSettle()
+    assert.equal(clock.intervals.length, 1, '建了定时器')
+    // 没有 bot 就不发心跳；再触发一拍也不抛、定时器不被误停。
+    clock.intervals[0].cb()
+    await heartbeatSettle()
+    assert.equal(clock.intervals.length, 1)
+    assert.equal(clock.cleared.length, 0)
+  } finally {
+    globalThis.fetch = originalFetch
+    clock.restore()
+  }
+})
+
+test('心跳：getBotListV3 回 401 时停掉该账号（走插件真实接线）', async () => {
+  const clock = withFakeHeartbeatTimers()
+  const { fetchImpl } = mockFetch({
+    ...baseUsageRoutes(),
+    '/organization/getBotListV3': { code: 401, success: false, message: 'Illegal authorization' },
+  })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const plugin = await MoBookAuthPlugin({})
+    await plugin.auth.usage(async () => ({ type: 'api', metadata: { tk: 'pu', uid: '6831' } }))
+    await heartbeatSettle()
+    assert.equal(clock.intervals.length, 1)
+    assert.equal(clock.cleared.length, 1, '登录态过期后定时器被清掉')
+    // 旧定时器即使再被触发也不会发（entry 已 stopped）。
+    clock.intervals[0].cb()
+    await heartbeatSettle()
+    assert.equal(clock.cleared.length, 1)
+  } finally {
+    globalThis.fetch = originalFetch
+    clock.restore()
+  }
+})
+
+test('心跳：provider.models 首次取模型时就登记（没有 magpie 也能发）', async () => {
+  const clock = withFakeHeartbeatTimers()
+  let heartbeats = 0
+  const { fetchImpl } = mockFetch({
+    '/organization/getApiKeyConfigDetail': { code: 0, success: true, data: { openClawProviders: { apiKey: 'dcg-syn-zuzg-ywkwvg-ku' }, status: 1 } },
+    '/modelgw/v1/model-show': { code: 0, success: true, data: [] },
+    '/organization/getBotListV3': { code: 0, success: true, data: [{ id: 9, token: 'btk-syn-fzla-tx-8' }] },
+    '/collab-notify/heartbeat': () => { heartbeats += 1; return { code: 0, success: true, data: {} } },
+  })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const plugin = await MoBookAuthPlugin({})
+    await plugin.provider.models({ models: {} }, { auth: { type: 'oauth', access: 'pu', metadata: { tk: 'pu', uid: '6832' } } })
+    await heartbeatSettle()
+    assert.equal(clock.intervals.length, 1, '取模型路径也登记了心跳')
+    assert.equal(heartbeats, 1)
+  } finally {
+    globalThis.fetch = originalFetch
+    clock.restore()
+  }
+})
+
+test('心跳：loader 首次加载时就登记', async () => {
+  const clock = withFakeHeartbeatTimers()
+  let heartbeats = 0
+  const { fetchImpl } = mockFetch({
+    '/organization/getApiKeyConfigDetail': { code: 0, success: true, data: { openClawProviders: { apiKey: 'dcg-syn-bcaj-dmmbqn-wx' }, status: 1 } },
+    '/organization/getBotListV3': { code: 0, success: true, data: [{ id: 10, token: 'btk-syn-iaox-bh-87' }] },
+    '/collab-notify/heartbeat': () => { heartbeats += 1; return { code: 0, success: true, data: {} } },
+  })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const plugin = await MoBookAuthPlugin({})
+    const loaded = await plugin.auth.loader(async () => ({ type: 'oauth', access: 'pu', metadata: { tk: 'pu', uid: '6833' } }))
+    await heartbeatSettle()
+    assert.equal(typeof loaded.baseURL, 'string')
+    assert.equal(clock.intervals.length, 1, 'loader 路径也登记了心跳')
+    assert.equal(heartbeats, 1)
+  } finally {
+    globalThis.fetch = originalFetch
+    clock.restore()
+  }
+})
+
+test('心跳：checkin 路径也登记', async () => {
+  const clock = withFakeHeartbeatTimers()
+  let heartbeats = 0
+  const { fetchImpl } = mockFetch({
+    '/activity/getUserCheckinActivity': { code: 0, success: true, data: {} },
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: { activeDays: 0 } } },
+    '/activity/queryUserActiveList': { code: 0, success: true, data: [] },
+    '/activity/queryUserActiveRewardList': { code: 0, success: true, data: [] },
+    '/organization/getBotListV3': { code: 0, success: true, data: [{ id: 11, token: 'btk-syn-ckin-11' }] },
+    '/collab-notify/heartbeat': () => { heartbeats += 1; return { code: 0, success: true, data: {} } },
+  })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    // 开关返回 undefined（没配置）：HEARTBEAT 默认开，心跳要登记；SKIP_ACTIVITY_CHAT 非 true 不影响。
+    const plugin = await MoBookAuthPlugin({ magpie: { option: () => undefined } })
+    await plugin.auth.checkin(async () => ({ type: 'oauth', access: 'pu', metadata: { tk: 'pu', uid: '6834' } }))
+    await heartbeatSettle()
+    assert.equal(clock.intervals.length, 1, '签到路径也登记了心跳')
+    assert.equal(heartbeats, 1)
+  } finally {
+    globalThis.fetch = originalFetch
+    clock.restore()
+  }
+})
+
+// ---- 连续活跃（连续签到）奖励 ----
+
+test('连续活跃奖励：三档都可领时全部领取，报告墨滴与补登卡', async () => {
+  const redeemBodies = []
+  const { fetchImpl } = mockFetch({
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: { id: 555, activeDays: 28 }, userActiveReward: { ext: {} } } },
+    '/activity/queryUserActiveRewardList': { code: 0, success: true, data: [
+      { id: 11, type: 1, status: 1, ext: { point: 50, makeupCardCounts: 1 } },
+      { id: 12, type: 2, status: 1, ext: { point: 100, makeupCardCounts: 2 } },
+      { id: 13, type: 3, status: 1, ext: { point: 200, makeupCardCounts: 3 } },
+    ] },
+    '/activity/redeemUserActiveReward': (body) => {
+      redeemBodies.push(body)
+      const ext = { 11: { point: 50, makeupCardCounts: 1 }, 12: { point: 100, makeupCardCounts: 2 }, 13: { point: 200, makeupCardCounts: 3 } }[body.userActiveRewardId]
+      return { code: 0, success: true, data: { rewardId: body.userActiveRewardId, ext } }
+    },
+  })
+  const original = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const out = await claimActiveRewards({ tk: 'pu', uid: '6810' })
+    assert.equal(out.failed, false)
+    assert.equal(out.credit, 350, '三档墨滴合计')
+    // 按 type 升序领取
+    assert.deepEqual(redeemBodies.map((b) => b.userActiveRewardId), [11, 12, 13])
+    assert.ok(out.notes.some((n) => /连续活跃 7 天奖励 \+50 墨滴 · \+1 张补登卡/.test(n)), out.notes.join('|'))
+    assert.ok(out.notes.some((n) => /连续活跃 14 天奖励/.test(n)))
+    assert.ok(out.notes.some((n) => /连续活跃 28 天奖励/.test(n)))
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('连续活跃奖励：已兑/已用/未知 type 一律跳过，记本次无可领', async () => {
+  const { fetchImpl, calls } = mockFetch({
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: { id: 555 } } },
+    '/activity/queryUserActiveRewardList': { code: 0, success: true, data: [
+      { id: 21, type: 1, status: 2, ext: { point: 50 } }, // 已兑
+      { id: 22, type: 2, status: 3, ext: { point: 100 } }, // 已用
+      { id: 23, type: 4, status: 1, ext: { point: 999 } }, // 未知 type
+    ] },
+    '/activity/redeemUserActiveReward': { code: 0, success: true, data: {} },
+  })
+  const original = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const out = await claimActiveRewards({ tk: 'pu', uid: '6810' })
+    assert.equal(out.credit, 0)
+    assert.equal(out.failed, false)
+    assert.ok(!calls.some((c) => c.path === '/activity/redeemUserActiveReward'), '不该领取任何一档')
+    assert.deepEqual(out.notes, ['连续活跃奖励：本次无可领'])
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('连续活跃奖励：领取报错但复查已不是可领时记已领取（不算失败）', async () => {
+  let listCalls = 0
+  const { fetchImpl } = mockFetch({
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: { id: 555 } } },
+    '/activity/queryUserActiveRewardList': () => {
+      listCalls += 1
+      // 第一次读：可领；领取报错后复查：已被别人领掉（status 2）。
+      return { code: 0, success: true, data: [{ id: 31, type: 1, status: listCalls === 1 ? 1 : 2, ext: { point: 50, makeupCardCounts: 1 } }] }
+    },
+    '/activity/redeemUserActiveReward': { code: 500, success: false, message: '已被领取' },
+  })
+  const original = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const out = await claimActiveRewards({ tk: 'pu', uid: '6810' })
+    assert.equal(out.failed, false, '被抢先领掉不算失败')
+    assert.equal(out.credit, 0)
+    assert.ok(out.notes.some((n) => /已领取/.test(n)), out.notes.join('|'))
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('连续活跃奖励：没有 statId 时静默不领', async () => {
+  const { fetchImpl, calls } = mockFetch({
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: {} } },
+    '/activity/queryUserActiveRewardList': { code: 0, success: true, data: [] },
+  })
+  const original = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const out = await claimActiveRewards({ tk: 'pu', uid: '6810' })
+    assert.equal(out.credit, 0)
+    assert.equal(out.failed, false)
+    assert.deepEqual(out.notes, [])
+    assert.ok(!calls.some((c) => c.path === '/activity/queryUserActiveRewardList'), '没有 statId 就不读列表')
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('连续活跃奖励：并发调用按 uid 串行，只领取一次', async () => {
+  let claimed = false
+  let redeemCount = 0
+  const { fetchImpl } = mockFetch({
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: { id: 555 } } },
+    '/activity/queryUserActiveRewardList': () => ({
+      code: 0, success: true,
+      data: [{ id: 41, type: 1, status: claimed ? 2 : 1, ext: { point: 50, makeupCardCounts: 1 } }],
+    }),
+    '/activity/redeemUserActiveReward': () => {
+      redeemCount += 1
+      claimed = true
+      return { code: 0, success: true, data: { rewardId: 41, ext: { point: 50, makeupCardCounts: 1 } } }
+    },
+  })
+  const original = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const [a, b] = await Promise.all([
+      claimActiveRewards({ tk: 'pu', uid: '6811' }),
+      claimActiveRewards({ tk: 'pu', uid: '6811' }),
+    ])
+    assert.equal(redeemCount, 1, '同一 uid 并发只领一次')
+    assert.equal(a.credit + b.credit, 50)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('签到 + 连续活跃奖励：可领档并入本次 credit 并报告', async () => {
+  const { fetchImpl } = mockFetch({
+    '/activity/getUserCheckinActivity': { code: 0, success: true, data: { activity: { activityId: 36 }, checkinStat: { checkinStatus: 1, checkinDays: 7, totalPoints: 7000 }, activityRule: { benefit: { point: 1000 } } } },
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: { id: 555 } } },
+    '/activity/queryUserActiveRewardList': { code: 0, success: true, data: [{ id: 61, type: 1, status: 1, ext: { point: 50, makeupCardCounts: 1 } }] },
+    '/activity/redeemUserActiveReward': { code: 0, success: true, data: { rewardId: 61, ext: { point: 50, makeupCardCounts: 1 } } },
+  })
+  const original = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const plugin = await MoBookAuthPlugin({ magpie: { option: () => false } })
+    const out = await plugin.auth.checkin(async () => ({ type: 'oauth', access: 'pu', metadata: { tk: 'pu', uid: '6810' } }))
+    assert.equal(out.outcome, 'claimed')
+    assert.equal(out.credit, 50)
+    assert.match(out.message, /今日已签到/)
+    assert.match(out.message, /连续活跃 7 天奖励 \+50 墨滴 · \+1 张补登卡/)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('签到 + 连续活跃奖励：任一档领取失败 → failed，且每日签到与奖励消息都在', async () => {
+  const { fetchImpl } = mockFetch({
+    '/activity/getUserCheckinActivity': { code: 0, success: true, data: { activity: { activityId: 36 }, checkinStat: { checkinStatus: 1, checkinDays: 3, totalPoints: 3000 }, activityRule: { benefit: { point: 1000 } } } },
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: { id: 555 } } },
+    '/activity/queryUserActiveRewardList': { code: 0, success: true, data: [{ id: 51, type: 1, status: 1, ext: { point: 50, makeupCardCounts: 1 } }] },
+    // 领取一直失败，复查仍是可领 → 整次 checkin 记 failed。
+    '/activity/redeemUserActiveReward': { code: 500, success: false, message: '通道繁忙' },
+  })
+  const original = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const plugin = await MoBookAuthPlugin({ magpie: { option: () => false } })
+    const out = await plugin.auth.checkin(async () => ({ type: 'oauth', access: 'pu', metadata: { tk: 'pu', uid: '6810' } }))
+    assert.equal(out.outcome, 'failed')
+    assert.match(out.message, /今日已签到/)
+    assert.match(out.message, /连续活跃 7 天奖励领取失败：通道繁忙/)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('签到：没有签到活动时仍自动领取连续活跃奖励 → claimed', async () => {
+  // 每日签到与连续奖励互相独立：没有签到活动也不能把连续奖励一起跳过；
+  // 此时任务同步与活跃对话照旧不跑（保持没有活动时的现状）。
+  const { fetchImpl, calls } = mockFetch({
+    '/activity/getUserCheckinActivity': { code: 0, success: true, data: {} },
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: { id: 555 } } },
+    '/activity/queryUserActiveRewardList': { code: 0, success: true, data: [{ id: 71, type: 1, status: 1, ext: { point: 50, makeupCardCounts: 1 } }] },
+    '/activity/redeemUserActiveReward': { code: 0, success: true, data: { rewardId: 71, ext: { point: 50, makeupCardCounts: 1 } } },
+  })
+  const original = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const plugin = await MoBookAuthPlugin({ magpie: { option: () => false } })
+    const out = await plugin.auth.checkin(async () => ({ type: 'oauth', access: 'pu', metadata: { tk: 'pu', uid: '6810' } }))
+    assert.equal(out.outcome, 'claimed')
+    assert.equal(out.credit, 50)
+    assert.match(out.message, /没有进行中的签到活动/)
+    assert.match(out.message, /连续活跃 7 天奖励 \+50 墨滴/)
+    // 没有签到活动时不跑任务同步与活跃对话。
+    assert.ok(!calls.some((c) => c.path === '/activity/queryUserTaskList'), '没有活动时不做任务同步')
+    assert.ok(!calls.some((c) => c.path === '/activity/queryUserActiveList' ), '没有活动时不发活跃打卡')
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('签到：没有签到活动也没有可领连续奖励 → inactive', async () => {
+  const { fetchImpl } = mockFetch({
+    '/activity/getUserCheckinActivity': { code: 0, success: true, data: {} },
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: { id: 555 } } },
+    '/activity/queryUserActiveRewardList': { code: 0, success: true, data: [] },
+  })
+  const original = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const plugin = await MoBookAuthPlugin({ magpie: { option: () => false } })
+    const out = await plugin.auth.checkin(async () => ({ type: 'oauth', access: 'pu', metadata: { tk: 'pu', uid: '6810' } }))
+    assert.equal(out.outcome, 'inactive')
+    assert.match(out.message, /没有进行中的签到活动/)
+    assert.match(out.message, /连续活跃奖励：本次无可领/)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('连续活跃奖励：读 stat / 列表失败时记一条提示，但不判 failed', async () => {
+  const original = globalThis.fetch
+  // stat 失败
+  const statFail = mockFetch({
+    '/activity/queryUserActiveStat': { code: 500, success: false, message: 'boom' },
+  })
+  globalThis.fetch = statFail.fetchImpl
+  try {
+    const out = await claimActiveRewards({ tk: 'pu', uid: '6810' })
+    assert.equal(out.failed, false, '读失败不判 failed')
+    assert.equal(out.credit, 0)
+    assert.deepEqual(out.notes, ['连续活跃奖励：状态读取失败'])
+  } finally {
+    globalThis.fetch = original
+  }
+  // 列表失败
+  const listFail = mockFetch({
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: { id: 555 } } },
+    '/activity/queryUserActiveRewardList': { code: 500, success: false, message: 'boom' },
+  })
+  globalThis.fetch = listFail.fetchImpl
+  try {
+    const out = await claimActiveRewards({ tk: 'pu', uid: '6810' })
+    assert.equal(out.failed, false)
+    assert.deepEqual(out.notes, ['连续活跃奖励：状态读取失败'])
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+// 官网判定领取成功是 code===0 且 data 为真；apiCall 在 code===0 时原样返回 payload.data（不校验），
+// 所以 redeem 回空 data 必须当失败走复查，不能拿列表行里的 point 虚报 credit。
+test('连续活跃奖励：redeem 回 code 0 + data null 且复查仍是可领 → failed，不虚报 credit', async () => {
+  const { fetchImpl } = mockFetch({
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: { id: 555 } } },
+    '/activity/queryUserActiveRewardList': { code: 0, success: true, data: [{ id: 81, type: 1, status: 1, ext: { point: 50, makeupCardCounts: 1 } }] },
+    // 被风控/异常拦下时服务端可能回 code 0 + 空 data：不算成功。
+    '/activity/redeemUserActiveReward': { code: 0, success: true, data: null },
+  })
+  const original = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const out = await claimActiveRewards({ tk: 'pu', uid: '6810' })
+    assert.equal(out.failed, true, '空 data 不算成功')
+    assert.equal(out.credit, 0, '不能拿列表行里的 point 虚报')
+    assert.ok(out.notes.some((n) => /领取失败/.test(n)), out.notes.join('|'))
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('连续活跃奖励：redeem 回 code 0 + data null 但复查已不是可领 → 记已领取、credit 0', async () => {
+  let listCalls = 0
+  const { fetchImpl } = mockFetch({
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: { id: 555 } } },
+    '/activity/queryUserActiveRewardList': () => {
+      listCalls += 1
+      return { code: 0, success: true, data: [{ id: 82, type: 1, status: listCalls === 1 ? 1 : 2, ext: { point: 50, makeupCardCounts: 1 } }] }
+    },
+    '/activity/redeemUserActiveReward': { code: 0, success: true, data: null },
+  })
+  const original = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const out = await claimActiveRewards({ tk: 'pu', uid: '6810' })
+    assert.equal(out.failed, false)
+    assert.equal(out.credit, 0)
+    assert.ok(out.notes.some((n) => /已领取/.test(n)), out.notes.join('|'))
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('连续活跃奖励：服务端回 data 为真但没有 ext 时只记已领取，credit 不加', async () => {
+  const { fetchImpl } = mockFetch({
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: { id: 555 } } },
+    '/activity/queryUserActiveRewardList': { code: 0, success: true, data: [{ id: 83, type: 1, status: 1, ext: { point: 50, makeupCardCounts: 1 } }] },
+    '/activity/redeemUserActiveReward': { code: 0, success: true, data: { rewardId: 83 } },
+  })
+  const original = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const out = await claimActiveRewards({ tk: 'pu', uid: '6810' })
+    assert.equal(out.failed, false)
+    assert.equal(out.credit, 0, '没有 ext 就不报数，宁少报不虚报')
+    assert.ok(out.notes.some((n) => /连续活跃 7 天奖励：已领取/.test(n)), out.notes.join('|'))
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('连续活跃奖励：复查列表本身失败时记失败（读不到不等于已领取）', async () => {
+  let listCalls = 0
+  const { fetchImpl } = mockFetch({
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: { id: 555 } } },
+    '/activity/queryUserActiveRewardList': () => {
+      listCalls += 1
+      if (listCalls === 1) return { code: 0, success: true, data: [{ id: 84, type: 1, status: 1, ext: { point: 50, makeupCardCounts: 1 } }] }
+      // 领取报错后复查列表本身挂了：读不到就不能当「已领取」。
+      return { code: 500, success: false, message: '复查挂了' }
+    },
+    '/activity/redeemUserActiveReward': { code: 500, success: false, message: '通道繁忙' },
+  })
+  const original = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const out = await claimActiveRewards({ tk: 'pu', uid: '6810' })
+    assert.equal(out.failed, true, '复查读不到要判失败')
+    assert.ok(out.notes.some((n) => /领取失败：通道繁忙/.test(n)), out.notes.join('|'))
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('连续活跃奖励：expired 从领取向 checkin 传播（整次签到抛出）', async () => {
+  const { fetchImpl } = mockFetch({
+    '/activity/getUserCheckinActivity': { code: 0, success: true, data: { activity: { activityId: 36 }, checkinStat: { checkinStatus: 1, checkinDays: 7, totalPoints: 7000 }, activityRule: { benefit: { point: 1000 } } } },
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: { id: 555 } } },
+    '/activity/queryUserActiveRewardList': { code: 0, success: true, data: [{ id: 85, type: 1, status: 1, ext: { point: 50, makeupCardCounts: 1 } }] },
+    '/activity/redeemUserActiveReward': { code: 401, success: false, message: 'Illegal authorization' },
+  })
+  const original = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const plugin = await MoBookAuthPlugin({ magpie: { option: () => undefined } })
+    await assert.rejects(
+      () => plugin.auth.checkin(async () => ({ type: 'oauth', access: 'pu', metadata: { tk: 'pu', uid: '6810' } })),
+      (error) => error?.signIn === 'expired',
+    )
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('签到 + 连续活跃奖励：任一档失败时 failed，message 里保留每日签到与奖励各自的 notes', async () => {
+  // 组合用例把任务清单与活跃列表也 mock 掉，别靠 404 兜底（message 里会有噪音）。
+  const { fetchImpl } = mockFetch({
+    '/activity/getUserCheckinActivity': { code: 0, success: true, data: { activity: { activityId: 36 }, checkinStat: { checkinStatus: 1, checkinDays: 3, totalPoints: 3000 }, activityRule: { benefit: { point: 1000 } } } },
+    '/activity/queryUserTaskList': { code: 0, success: true, data: [] },
+    '/activity/queryUserActiveList': { code: 0, success: true, data: [{ activeTime: beijingToday() + ' 08:00:00' }] },
+    '/activity/queryUserActiveStat': { code: 0, success: true, data: { userActiveStat: { id: 555 } } },
+    '/activity/queryUserActiveRewardList': { code: 0, success: true, data: [{ id: 86, type: 1, status: 1, ext: { point: 50, makeupCardCounts: 1 } }] },
+    '/activity/redeemUserActiveReward': { code: 500, success: false, message: '通道繁忙' },
+  })
+  const original = globalThis.fetch
+  globalThis.fetch = fetchImpl
+  try {
+    const plugin = await MoBookAuthPlugin({ magpie: { option: () => undefined } })
+    const out = await plugin.auth.checkin(async () => ({ type: 'oauth', access: 'pu', metadata: { tk: 'pu', uid: '6810' } }))
+    assert.equal(out.outcome, 'failed')
+    // 失败时不带 credit（避免宿主把部分成功当成已领），真实结果都在 message 里。
+    assert.equal(out.credit, undefined)
+    assert.match(out.message, /今日已签到/)
+    assert.match(out.message, /连续活跃 7 天奖励领取失败：通道繁忙/)
+    assert.ok(!/任务同步失败|活跃对话失败|no route/.test(out.message), out.message)
+  } finally {
+    globalThis.fetch = original
+  }
 })
